@@ -94,28 +94,6 @@ func externalCount() -> Int {
     activeDisplays().filter { CGDisplayIsBuiltin($0) == 0 }.count
 }
 
-// CoreGraphics caches the display list per process, and display-reconfiguration
-// events are not delivered to launchd-managed processes on Tahoe — so in the
-// long-running watch daemon externalCount() reports the topology from launch
-// time. A short-lived child process gets a fresh WindowServer connection and
-// therefore the real current list.
-func freshExternalCount() -> Int {
-    guard let exe = Bundle.main.executableURL else { return externalCount() }
-    let p = Process()
-    p.executableURL = exe
-    p.arguments = ["external-count"]
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    p.standardError = FileHandle.nullDevice
-    guard (try? p.run()) != nil else { return externalCount() }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    guard p.terminationStatus == 0,
-          let n = Int(String(data: data, encoding: .utf8)?
-              .trimmingCharacters(in: .whitespacesAndNewlines) ?? "") else { return externalCount() }
-    return n
-}
-
 func allModes(_ d: CGDirectDisplayID) -> [CGDisplayMode] {
     let opts = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
     return (CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode]) ?? []
@@ -208,6 +186,62 @@ func resetSaved(_ d: CGDirectDisplayID) -> String {
     return "reset failed"
 }
 
+// MARK: - Watcher actions
+
+// What the watcher does on launch / quit. Both return a log line. The daemon
+// never calls these itself — see runAction().
+func launchAction(_ cfg: Config) -> String {
+    let ext = externalCount()
+    guard ext == 0 else { return "\(ext) external(s) connected — no change" }
+    guard let d = builtinDisplay() else { return "built-in display offline — no change" }
+    guard let t = pickMode(d, w: cfg.width, h: cfg.height, hidpi: cfg.hidpi,
+                           hz: preferredHz(d, explicit: cfg.hz)) else {
+        return "target \(cfg.width)x\(cfg.height) not in mode list — override installed and rebooted?"
+    }
+    if let cur = CGDisplayCopyDisplayMode(d), cur.ioDisplayModeID == t.ioDisplayModeID {
+        return "already at \(modeDesc(t))"
+    }
+    saveCurrentModeIfNeeded(d)
+    return apply(d, t) ? "no externals -> \(modeDesc(t))" : "failed to set \(modeDesc(t))"
+}
+
+func quitAction() -> String {
+    guard FileManager.default.fileExists(atPath: stateURL.path) else { return "nothing to reset" }
+    guard let d = builtinDisplay() else { return "built-in display offline — reset skipped" }
+    return resetSaved(d)
+}
+
+// CoreGraphics caches the display list per process, and display-reconfiguration
+// events are not delivered to launchd-managed processes on Tahoe — so inside the
+// long-running watch daemon every display query (externals, built-in, modes)
+// reflects a stale topology, e.g. "built-in offline" forever after docking in
+// clamshell mode. A short-lived child process gets a fresh WindowServer
+// connection, so the daemon runs each action as `setres on-launch|on-quit`.
+func runAction(_ args: [String]) -> String {
+    guard let exe = Bundle.main.executableURL else { return "cannot locate own executable — action skipped" }
+    let p = Process()
+    p.executableURL = exe
+    p.arguments = args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    do { try p.run() } catch { return "failed to run \(args[0]): \(error.localizedDescription)" }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    let out = String(data: data, encoding: .utf8)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return p.terminationStatus == 0 ? out : "\(args[0]) exited \(p.terminationStatus): \(out)"
+}
+
+// Child-process arguments carrying the daemon's effective target, so CLI
+// overrides given to `watch` reach the action.
+func launchArgs(_ cfg: Config) -> [String] {
+    var a = ["on-launch", "\(cfg.width)x\(cfg.height)"]
+    if cfg.hidpi { a.append("--hidpi") }
+    if let hz = cfg.hz { a += ["--hz", String(hz)] }
+    return a
+}
+
 // MARK: - EVE watcher
 
 func eveRunning() -> Bool {
@@ -240,9 +274,9 @@ final class Watcher {
         log("watch started: target \(cfg.width)x\(cfg.height)\(cfg.hidpi ? " hidpi" : " low-res"), EVE running: \(evePrev)")
         if evePrev {
             log("EVE already running — leaving resolution alone")
-        } else if FileManager.default.fileExists(atPath: stateURL.path), let d = builtinDisplay() {
+        } else if FileManager.default.fileExists(atPath: stateURL.path) {
             // Stale state from a previous run (crash/logout mid-game) — clean up.
-            log(resetSaved(d))
+            log("stale saved mode -> \(runAction(["on-quit"]))")
         }
     }
 
@@ -267,38 +301,11 @@ final class Watcher {
     }
 
     private func onEveLaunch() {
-        let ext = freshExternalCount()
-        guard ext == 0 else {
-            log("EVE launched, \(ext) external(s) connected — no change")
-            return
-        }
-        guard let d = builtinDisplay() else {
-            log("EVE launched, built-in display offline — no change")
-            return
-        }
-        guard let t = pickMode(d, w: cfg.width, h: cfg.height, hidpi: cfg.hidpi,
-                               hz: preferredHz(d, explicit: cfg.hz)) else {
-            log("target \(cfg.width)x\(cfg.height) not in mode list — override installed and rebooted?")
-            return
-        }
-        if let cur = CGDisplayCopyDisplayMode(d), cur.ioDisplayModeID == t.ioDisplayModeID {
-            log("EVE launched, already at \(modeDesc(t))")
-            return
-        }
-        saveCurrentModeIfNeeded(d)
-        log(apply(d, t) ? "EVE launched, no externals -> \(modeDesc(t))" : "failed to set \(modeDesc(t))")
+        log("EVE launched -> \(runAction(launchArgs(cfg)))")
     }
 
     private func onEveQuit() {
-        guard FileManager.default.fileExists(atPath: stateURL.path) else {
-            log("EVE quit, nothing to reset")
-            return
-        }
-        guard let d = builtinDisplay() else {
-            log("EVE quit, built-in display offline — reset skipped")
-            return
-        }
-        log("EVE quit -> \(resetSaved(d))")
+        log("EVE quit -> \(runAction(["on-quit"]))")
     }
 }
 
@@ -407,9 +414,12 @@ case "reset":
 case "watch":
     runWatch(cfg: config)
 
-// Internal: fresh-process external display count for the watch daemon.
-case "external-count":
-    print(externalCount())
+// Internal: watch daemon actions, run in a fresh child process (see runAction).
+case "on-launch":
+    print(launchAction(config))
+
+case "on-quit":
+    print(quitAction())
 
 case "help", "-h":
     print(usage)
